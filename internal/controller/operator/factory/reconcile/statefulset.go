@@ -166,6 +166,9 @@ func StatefulSet(ctx context.Context, rclient client.Client, newObj, prevObj *ap
 			}
 		}
 
+		if ignorePVCSize {
+			preserveSTSPVCStorageRequests(&existingObj, newObj)
+		}
 		mustRecreateSTS, mustRecreatePod := isSTSRecreateRequired(ctx, &existingObj, newObj, prevVCTs)
 		if mustRecreateSTS {
 			recreatePod = mustRecreatePod
