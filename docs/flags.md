@@ -37,6 +37,8 @@ Usage of bin/operator:
     	dry run mode for the operator. If enabled, the operator reconciles every existing object once, sends each mutating request with server-side dry-run, so it is validated by the API server but not persisted, and exits. It exits with code 1 if any reconcile fails. See https://docs.victoriametrics.com/operator/configuration/#dry-run-mode
   -health-probe-bind-address string
     	The address the probes (health, ready) binds to. (default ":8081")
+  -ignore-pvc-size
+    	ignore PVC storage size during reconciliation for all resources. Existing PVC and StatefulSet volume claim template sizes are preserved; custom resource sizes are only used for newly created objects.
   -leader-elect
     	Enable leader election for controller manager. Enabling this will ensure there is only one active controller manager.
   -leader-elect-id string

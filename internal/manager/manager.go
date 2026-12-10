@@ -128,6 +128,7 @@ var (
 		`Example: "ts:timestamp,msg:message" renames "ts" to "timestamp" and "msg" to "message".`+
 		"Supported fields: ts, level, caller, msg")
 	dryRun          = managerFlags.Bool("dry-run", os.Getenv("DRY_RUN") == "true", "dry run mode for the operator. If enabled, the operator reconciles every existing object once, sends each mutating request with server-side dry-run, so it is validated by the API server but not persisted, and exits. It exits with code 1 if any reconcile fails. See https://docs.victoriametrics.com/operator/configuration/#dry-run-mode")
+	ignorePVCSize   = managerFlags.Bool("ignore-pvc-size", false, "ignore PVC storage size during reconciliation for all resources. Existing PVC and StatefulSet volume claim template sizes are preserved; custom resource sizes are only used for newly created objects.")
 	statusUpdateTTL = managerFlags.Duration("controller.statusLastUpdateTimeTTL", time.Hour, "Configures TTL for LastUpdateTime status.conditions fields. "+
 		"It's used to detect stale parent objects on child objects. Like VMAlert->VMRule .status.Conditions.Type")
 )
@@ -240,6 +241,7 @@ func RunManager(ctx context.Context) error {
 	}
 
 	reconcile.Init(baseConfig, *statusUpdateTTL)
+	reconcile.SetIgnorePVCSize(*ignorePVCSize)
 	config := GetRESTConfig()
 	config.RateLimiter = flowcontrol.NewTokenBucketRateLimiter(float32(*clientQPS), *clientBurst)
 
