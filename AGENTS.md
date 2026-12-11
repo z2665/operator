@@ -114,7 +114,7 @@ Build operator and config-reloader from the same validated commit on `master`. R
 
 Use a Git tag such as `v0.76.0-custom.1`, with corresponding image tags:
 
-- `operator-v0.76.0-custom.1`
+- `v0.76.0-custom.1`
 - `config-reloader-v0.76.0-custom.1`
 
 The standard image build targets are:
@@ -130,7 +130,7 @@ Do not push Git tags or container images unless the user explicitly requests it.
 
 For staging and release images, use the `Custom Images` workflow (`.github/workflows/security-image.yml`). It builds both components for linux/amd64 and linux/arm64 and blocks publication on dependency, source, builder-image, or final-image HIGH/CRITICAL security findings. Do not bypass these checks or add ignores to make a build pass.
 
-Use a unique `image-tag` for each published build. The workflow produces `operator-<image-tag>` and `config-reloader-<image-tag>` multi-architecture images in GHCR. It can be run against a feature branch before its workflow changes reach `master`:
+Use a unique `image-tag` for each published build. The workflow uses `<image-tag>` directly for the operator image and `config-reloader-<image-tag>` for the config-reloader image in GHCR. Do not add an `operator-` prefix to the operator image tag. The workflow can be run against a feature branch before its workflow changes reach `master`:
 
 ```bash
 gh workflow run security-image.yml --ref <branch> -f image-tag=<image-tag> -f push=true

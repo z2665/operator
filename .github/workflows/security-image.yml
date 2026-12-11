@@ -5,7 +5,7 @@ on:
     inputs:
       image-tag:
         description: Shared tag for operator and config-reloader images
-        default: v0.76.0-stg.2
+        default: v0.76.0-stg.3
         required: true
         type: string
       push:
@@ -97,17 +97,21 @@ jobs:
           - component: operator
             root: ./cmd
             arch: amd64
+            prefix: ""
           - component: operator
             root: ./cmd
             arch: arm64
+            prefix: ""
           - component: config-reloader
             root: ./cmd/config-reloader
             arch: amd64
+            prefix: "config-reloader-"
           - component: config-reloader
             root: ./cmd/config-reloader
             arch: arm64
+            prefix: "config-reloader-"
     env:
-      COMPONENT: ${{ matrix.component }}
+      IMAGE_NAME: ${{ matrix.prefix }}${{ inputs.image-tag }}
       ROOT: ${{ matrix.root }}
       ARCH: ${{ matrix.arch }}
       IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/operator
@@ -159,14 +163,14 @@ jobs:
             --platform "linux/${ARCH}" \
             --build-arg ROOT="${ROOT}" \
             --build-arg BUILDINFO="${BUILDINFO}" \
-            --tag "${IMAGE_REPOSITORY}:${COMPONENT}-${IMAGE_TAG}-${ARCH}" \
+            --tag "${IMAGE_REPOSITORY}:${IMAGE_NAME}-${ARCH}" \
             --push \
             .
 
       - name: Record scanned image reference
         if: inputs.push
         run: |
-          echo "${IMAGE_REPOSITORY}:${COMPONENT}-${IMAGE_TAG}-${ARCH}" >> "$GITHUB_STEP_SUMMARY"
+          echo "${IMAGE_REPOSITORY}:${IMAGE_NAME}-${ARCH}" >> "$GITHUB_STEP_SUMMARY"
 
   manifest:
     name: Publish multi-architecture manifests
@@ -189,8 +193,7 @@ jobs:
 
       - name: Create and push manifests
         run: |
-          for component in operator config-reloader; do
-            tag="${component}-${IMAGE_TAG}"
+          for tag in "${IMAGE_TAG}" "config-reloader-${IMAGE_TAG}"; do
             docker buildx imagetools create \
               --tag "${IMAGE_REPOSITORY}:${tag}" \
               "${IMAGE_REPOSITORY}:${tag}-amd64" \
