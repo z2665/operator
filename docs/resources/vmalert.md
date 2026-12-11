@@ -51,6 +51,18 @@ Also, you can check out the [examples](https://docs.victoriametrics.com/operator
 The Operator renders the selected `VMRule`s into the rule `ConfigMap`s and updates them whenever a `VMRule`
 or the `VMAlert` itself changes.
 
+### Stable rule files and generation sync
+
+Each selected `VMRule` is stored in a stable `<namespace>.<name>.yaml` file, independently of the ConfigMap bucket that contains its compressed data. All buckets are exposed through one projected volume and vmalert reads the synchronized `/etc/vmalert/rules-out/synced/*.yaml` directory. Moving a `VMRule` between buckets therefore does not change its file identity or recreate its rule groups in vmalert.
+
+The projected ConfigMap set is stable. Its size is recorded in a generation manifest and only grows when more buckets are required; removing rules empties buckets without removing their projected sources. Increasing the bucket count changes the Deployment and triggers a rollout, while ordinary rule updates and bucket shrinkage do not.
+
+The generation manifest records the complete set of rule filenames and content hashes. The operator updates data buckets before publishing the manifest. The config-reloader waits until every projected file matches the manifest, atomically replaces the synchronized directory and triggers one reload per generation. If files from different generations are visible, it keeps the previous synchronized directory and does not reload. The init config-reloader performs the same validation before vmalert starts.
+
+Upgrading to this layout changes rule file paths once and resets pending alert state during the migration. The operator and config-reloader images must be upgraded together to a version supporting the `--generation-manifest` flag. Old ConfigMaps are removed only after the updated Deployment reconciles successfully.
+
+A single `VMRule` must fit within `VM_CONFIG_DATA_BUDGET_BYTES` after compression. Larger objects are rejected with an explicit error instead of being split across unstable file paths.
+
 `VMRule`s are selected by two [label selectors](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors)
 in the `VMAlert` spec:
 

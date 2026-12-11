@@ -114,7 +114,7 @@ Build operator and config-reloader from the same validated commit on `master`. R
 
 Use a Git tag such as `v0.76.0-custom.1`, with corresponding image tags:
 
-- `operator-v0.76.0-custom.1`
+- `v0.76.0-custom.1`
 - `config-reloader-v0.76.0-custom.1`
 
 The standard image build targets are:
@@ -127,3 +127,13 @@ make docker-build-config-reloader ORG=<organization> TAG=<version-without-config
 The config-reloader target automatically prefixes the supplied tag with `config-reloader-`. Check custom workflow inputs and default image tags before starting a release build.
 
 Do not push Git tags or container images unless the user explicitly requests it. Releases must be reproducible from a committed revision; do not release from uncommitted working-tree changes.
+
+For staging and release images, use the `Custom Images` workflow (`.github/workflows/security-image.yml`). It builds both components for linux/amd64 and linux/arm64 and blocks publication on dependency, source, builder-image, or final-image HIGH/CRITICAL security findings. Do not bypass these checks or add ignores to make a build pass.
+
+Use a unique `image-tag` for each published build. The workflow uses `<image-tag>` directly for the operator image and `config-reloader-<image-tag>` for the config-reloader image in GHCR. Do not add an `operator-` prefix to the operator image tag. The workflow can be run against a feature branch before its workflow changes reach `master`:
+
+```bash
+gh workflow run security-image.yml --ref <branch> -f image-tag=<image-tag> -f push=true
+```
+
+Use `push=false` to validate the build and scans without publishing. After publication, inspect both manifests and run both images with `--version`; local image verification does not replace staging acceptance.

@@ -1,45 +1,202 @@
-name: Security Image
+name: Custom Images
 
 on:
   workflow_dispatch:
     inputs:
       image-tag:
-        description: Image tag to publish
-        default: config-reloader-v0.75.2-p1
+        description: Shared tag for operator and config-reloader images
+        default: v0.76.0-stg.3
         required: true
         type: string
+      push:
+        description: Push per-architecture images and multi-architecture manifests to GHCR
+        default: true
+        required: true
+        type: boolean
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: custom-images-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  build:
+  preflight:
+    name: Dependency and base image security checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          go-version: 1.27.4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            go.sum
+            api/go.sum
+
+      - name: Verify module checksums
+        run: |
+          go mod verify
+          cd api && go mod verify
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+
+      - name: Check Go dependencies for reachable vulnerabilities
+        run: |
+          govulncheck ./...
+          cd api && govulncheck ./...
+
+      - name: Scan source dependencies and secrets
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: 1
+          ignore-unfixed: false
+          skip-dirs: vendor
+          trivyignores: .trivyignore
+          version: v0.70.0
+          timeout: 15m
+
+      - name: Scan Go builder image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: golang:1.27.5-alpine
+          severity: HIGH,CRITICAL
+          exit-code: 1
+          ignore-unfixed: false
+          trivyignores: .trivyignore
+          version: v0.70.0
+          timeout: 15m
+
+      - name: Test affected components
+        run: |
+          go test ./cmd/config-reloader/... ./internal/controller/operator/factory/vmalert/... ./internal/controller/operator/factory/reconcile/...
+          cd api && go test ./operator/...
+
+  build:
+    name: ${{ matrix.component }} linux/${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    needs: preflight
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - component: operator
+            root: ./cmd
+            arch: amd64
+            prefix: ""
+          - component: operator
+            root: ./cmd
+            arch: arm64
+            prefix: ""
+          - component: config-reloader
+            root: ./cmd/config-reloader
+            arch: amd64
+            prefix: "config-reloader-"
+          - component: config-reloader
+            root: ./cmd/config-reloader
+            arch: arm64
+            prefix: "config-reloader-"
+    env:
+      IMAGE_NAME: ${{ matrix.prefix }}${{ inputs.image-tag }}
+      ROOT: ${{ matrix.root }}
+      ARCH: ${{ matrix.arch }}
+      IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/operator
+      IMAGE_TAG: ${{ inputs.image-tag }}
+      BUILDINFO: ${{ matrix.component }}-${{ inputs.image-tag }}
+      IMAGE_TAR: /tmp/${{ matrix.component }}-${{ matrix.arch }}.tar
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build Docker image archive
+        run: |
+          docker buildx build \
+            --platform "linux/${ARCH}" \
+            --build-arg ROOT="${ROOT}" \
+            --build-arg BUILDINFO="${BUILDINFO}" \
+            --output "type=docker,dest=${IMAGE_TAR}" \
+            .
+
+      - name: Scan image archive before publishing
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          input: ${{ env.IMAGE_TAR }}
+          severity: HIGH,CRITICAL
+          exit-code: 1
+          ignore-unfixed: false
+          trivyignores: .trivyignore
+          version: v0.70.0
+          timeout: 15m
+
+      - name: Login to GHCR
+        if: inputs.push
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Test config reloader
-        run: go test ./cmd/config-reloader/...
-      - name: Build Linux binaries
-        run: |
-          for arch in amd64 arm64; do
-            GOOS=linux GOARCH="${arch}" CGO_ENABLED=0 make build-config-reloader
-            mkdir -p "security-build/linux-${arch}"
-            cp bin/config-reloader "security-build/linux-${arch}/config-reloader"
-          done
-      - name: Build and push image
+
+      - name: Push per-architecture image
+        if: inputs.push
         run: |
           docker buildx build \
-            --platform linux/amd64,linux/arm64 \
-            -f Dockerfile.multiarch \
-            -t "ghcr.io/${{ github.repository_owner }}/operator:${{ inputs.image-tag }}" \
-            --push .
+            --platform "linux/${ARCH}" \
+            --build-arg ROOT="${ROOT}" \
+            --build-arg BUILDINFO="${BUILDINFO}" \
+            --tag "${IMAGE_REPOSITORY}:${IMAGE_NAME}-${ARCH}" \
+            --push \
+            .
+
+      - name: Record scanned image reference
+        if: inputs.push
+        run: |
+          echo "${IMAGE_REPOSITORY}:${IMAGE_NAME}-${ARCH}" >> "$GITHUB_STEP_SUMMARY"
+
+  manifest:
+    name: Publish multi-architecture manifests
+    runs-on: ubuntu-latest
+    needs: build
+    if: inputs.push
+    env:
+      IMAGE_REPOSITORY: ghcr.io/${{ github.repository_owner }}/operator
+      IMAGE_TAG: ${{ inputs.image-tag }}
+    steps:
+      - name: Setup Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push manifests
+        run: |
+          for tag in "${IMAGE_TAG}" "config-reloader-${IMAGE_TAG}"; do
+            docker buildx imagetools create \
+              --tag "${IMAGE_REPOSITORY}:${tag}" \
+              "${IMAGE_REPOSITORY}:${tag}-amd64" \
+              "${IMAGE_REPOSITORY}:${tag}-arm64"
+            echo "${IMAGE_REPOSITORY}:${tag}" >> "$GITHUB_STEP_SUMMARY"
+          done

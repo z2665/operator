@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"io"
+	"sort"
 	"testing"
 	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"gopkg.in/yaml.v2"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -22,29 +25,32 @@ import (
 	"github.com/VictoriaMetrics/operator/internal/controller/operator/factory/k8stools"
 )
 
-// groupNamesFromCM decompresses and unmarshals the rules.yaml BinaryData entry,
-// returning the contained group names for easy assertion.
+// groupNamesFromCM decompresses every rule file and returns group names in filename order.
 func groupNamesFromCM(t *testing.T, cm corev1.ConfigMap) []string {
 	t.Helper()
-	data, ok := cm.BinaryData[rulesFilename]
-	if !ok {
-		return nil
+	keys := make([]string, 0, len(cm.BinaryData))
+	for key := range cm.BinaryData {
+		keys = append(keys, key)
 	}
-	r, err := gzip.NewReader(bytes.NewReader(data))
-	if !assert.NoError(t, err) {
-		return nil
-	}
-	decompressed, err := io.ReadAll(r)
-	if !assert.NoError(t, err) {
-		return nil
-	}
-	var spec vmv1beta1.VMRuleSpec
-	if !assert.NoError(t, yaml.Unmarshal(decompressed, &spec)) {
-		return nil
-	}
-	names := make([]string, 0, len(spec.Groups))
-	for _, g := range spec.Groups {
-		names = append(names, g.Name)
+	sort.Strings(keys)
+	var names []string
+	for _, key := range keys {
+		data := cm.BinaryData[key]
+		r, err := gzip.NewReader(bytes.NewReader(data))
+		if !assert.NoError(t, err) {
+			return nil
+		}
+		decompressed, err := io.ReadAll(r)
+		if !assert.NoError(t, err) {
+			return nil
+		}
+		var spec vmv1beta1.VMRuleSpec
+		if !assert.NoError(t, yaml.Unmarshal(decompressed, &spec)) {
+			return nil
+		}
+		for _, g := range spec.Groups {
+			names = append(names, g.Name)
+		}
 	}
 	return names
 }
@@ -61,8 +67,12 @@ func TestSelectRules(t *testing.T) {
 		t.Helper()
 		ctx := context.Background()
 		fclient := k8stools.GetTestClientWithObjects(o.predefinedObjects)
-		_, got, err := selectRules(ctx, fclient, o.cr, o.hasNotifiers)
+		_, files, err := selectRules(ctx, fclient, o.cr, o.hasNotifiers)
 		assert.NoError(t, err)
+		var got []vmv1beta1.RuleGroup
+		for _, f := range files {
+			got = append(got, f.groups...)
+		}
 		assert.Equal(t, o.want, got)
 	}
 
@@ -259,7 +269,11 @@ func TestCreateOrUpdateRuleConfigMaps(t *testing.T) {
 		fclient := k8stools.GetTestClientWithObjects(o.predefinedObjects)
 		got, err := CreateOrUpdateRuleConfigMaps(context.TODO(), fclient, o.cr, nil, o.hasNotifiers)
 		assert.NoError(t, err)
-		assert.Equal(t, o.want, got)
+		if o.want == nil {
+			assert.Nil(t, got)
+		} else {
+			assert.Equal(t, append(o.want, ruleManifestConfigMapName(o.cr.Name)), got)
+		}
 	}
 
 	// IsUnmanaged when no selectors and SelectAllByDefault=false: returns nil without creating ConfigMaps
@@ -358,12 +372,13 @@ func TestCreateOrUpdateRuleConfigMaps_EmptyPlaceholder(t *testing.T) {
 	fclient := k8stools.GetTestClientWithObjects(nil)
 	names, err := CreateOrUpdateRuleConfigMaps(ctx, fclient, cr, nil, true)
 	assert.NoError(t, err)
-	if !assert.Equal(t, []string{"vm-base-vmalert-rulefiles-0"}, names) {
+	if !assert.Equal(t, []string{"vm-base-vmalert-rulefiles-0", "vm-base-vmalert-rulefiles-manifest"}, names) {
 		return
 	}
 
 	var cm corev1.ConfigMap
 	assert.NoError(t, fclient.Get(ctx, types.NamespacedName{Name: names[0], Namespace: cr.Namespace}, &cm))
+	assert.Contains(t, cm.BinaryData, "empty.yaml")
 	assert.Empty(t, groupNamesFromCM(t, cm))
 }
 
@@ -382,7 +397,7 @@ func TestRuleRebalance(t *testing.T) {
 		}
 	}
 
-	singleGroupData, err := yaml.Marshal([]vmv1beta1.RuleGroup{mkRule("default", "rule-x", "job:x:total").Spec.Groups[0]})
+	singleGroupData, err := yaml.Marshal(vmv1beta1.VMRuleSpec{Groups: mkRule("default", "rule-x", "job:x:total").Spec.Groups})
 	assert.NoError(t, err)
 	singleGroupCompressed, err := build.GzipConfig(singleGroupData)
 	assert.NoError(t, err)
@@ -398,44 +413,53 @@ func TestRuleRebalance(t *testing.T) {
 	}
 
 	ruleB := mkRule(ns, "rule-b", "job:b:total")
-
 	firstRuleCM := "vm-recording-rulefiles-0"
 	secondRuleCM := "vm-recording-rulefiles-1"
+	manifestCM := "vm-recording-rulefiles-manifest"
 
-	// one rule fits in a single ConfigMap
 	fclient := k8stools.GetTestClientWithObjects([]runtime.Object{ruleB})
 	names, err := CreateOrUpdateRuleConfigMaps(ctx, fclient, cr, nil, true)
 	assert.NoError(t, err)
-	assert.Equal(t, []string{firstRuleCM}, names)
+	assert.Equal(t, []string{firstRuleCM, manifestCM}, names)
 
 	var cm0, cm1 corev1.ConfigMap
 	assert.NoError(t, fclient.Get(ctx, types.NamespacedName{Name: firstRuleCM, Namespace: ns}, &cm0))
-	assert.Contains(t, cm0.BinaryData, rulesFilename, "cm-0 must have rules.yaml")
+	assert.Contains(t, cm0.BinaryData, "default.rule-b.yaml")
 	assert.Equal(t, []string{"rule-b"}, groupNamesFromCM(t, cm0))
 
-	// adding a second rule forces a split; VMRules are sorted by key so rule-a goes into cm-0
-	// and rule-b spills into cm-1
 	ruleA := mkRule(ns, "rule-a", "job:a:total")
 	assert.NoError(t, fclient.Create(ctx, ruleA))
-
 	names, err = CreateOrUpdateRuleConfigMaps(ctx, fclient, cr, nil, true)
 	assert.NoError(t, err)
-	assert.Equal(t, []string{firstRuleCM, secondRuleCM}, names)
+	assert.Equal(t, []string{firstRuleCM, secondRuleCM, manifestCM}, names)
 
 	assert.NoError(t, fclient.Get(ctx, types.NamespacedName{Name: firstRuleCM, Namespace: ns}, &cm0))
 	assert.NoError(t, fclient.Get(ctx, types.NamespacedName{Name: secondRuleCM, Namespace: ns}, &cm1))
+	assert.Equal(t, []string{"rule-a"}, groupNamesFromCM(t, cm0))
+	assert.Equal(t, []string{"rule-b"}, groupNamesFromCM(t, cm1))
 
-	assert.Equal(t, []string{"rule-a"}, groupNamesFromCM(t, cm0), "rule-a must be in cm-0 after split")
-	assert.Equal(t, []string{"rule-b"}, groupNamesFromCM(t, cm1), "rule-b must be in cm-1 after split")
+	var generatedManifest rulesManifest
+	assert.NoError(t, fclient.Get(ctx, types.NamespacedName{Name: manifestCM, Namespace: ns}, &cm0))
+	assert.NoError(t, json.Unmarshal([]byte(cm0.Data[rulesManifestFilename]), &generatedManifest))
+	assert.Equal(t, 2, generatedManifest.BucketCount)
+	assert.Len(t, generatedManifest.Files, 2)
+	assert.NotEmpty(t, generatedManifest.Generation)
 
-	// two VMRules sharing the same group name must land in separate ConfigMaps even if both fit
-	// within the size limit, because group names must be unique within a single rules.yaml file.
+	// Shrinking the rule set keeps the projected ConfigMap set stable.
+	assert.NoError(t, fclient.Delete(ctx, ruleA))
+	names, err = CreateOrUpdateRuleConfigMaps(ctx, fclient, cr, nil, true)
+	assert.NoError(t, err)
+	assert.Equal(t, []string{firstRuleCM, secondRuleCM, manifestCM}, names)
+	assert.NoError(t, fclient.Get(ctx, types.NamespacedName{Name: secondRuleCM, Namespace: ns}, &cm1))
+	assert.Empty(t, cm1.BinaryData)
+
+	// Duplicate group names can coexist because their VMRule filenames differ.
 	config.MustGetBaseConfig().ConfigDataBudgetBytes = origLimit
 	ruleConflict := &vmv1beta1.VMRule{
 		ObjectMeta: metav1.ObjectMeta{Name: "rule-conflict", Namespace: ns},
 		Spec: vmv1beta1.VMRuleSpec{
 			Groups: []vmv1beta1.RuleGroup{{
-				Name:  "rule-a", // same group name as ruleA
+				Name:  "rule-a",
 				Rules: []vmv1beta1.Rule{{Record: "job:conflict:total", Expr: "vector(1)"}},
 			}},
 		},
@@ -443,15 +467,81 @@ func TestRuleRebalance(t *testing.T) {
 	fclient2 := k8stools.GetTestClientWithObjects([]runtime.Object{ruleA, ruleConflict})
 	names, err = CreateOrUpdateRuleConfigMaps(ctx, fclient2, cr, nil, true)
 	assert.NoError(t, err)
-	assert.Equal(t, []string{firstRuleCM, secondRuleCM}, names, "conflicting group names must land in separate ConfigMaps")
+	assert.Equal(t, []string{firstRuleCM, manifestCM}, names)
 
-	var cm0c, cm1c corev1.ConfigMap
-	assert.NoError(t, fclient2.Get(ctx, types.NamespacedName{Name: firstRuleCM, Namespace: ns}, &cm0c))
-	assert.NoError(t, fclient2.Get(ctx, types.NamespacedName{Name: secondRuleCM, Namespace: ns}, &cm1c))
-	g0 := groupNamesFromCM(t, cm0c)
-	g1 := groupNamesFromCM(t, cm1c)
-	assert.Equal(t, []string{"rule-a"}, g0)
-	assert.Equal(t, []string{"rule-a"}, g1)
+	var conflictCM corev1.ConfigMap
+	assert.NoError(t, fclient2.Get(ctx, types.NamespacedName{Name: firstRuleCM, Namespace: ns}, &conflictCM))
+	assert.Equal(t, []string{"rule-a", "rule-a"}, groupNamesFromCM(t, conflictCM))
+}
+
+func TestMakeRulesConfigMapsDeterministicGeneration(t *testing.T) {
+	files := []ruleFile{{
+		key: "default.example.yaml",
+		groups: []vmv1beta1.RuleGroup{{
+			Name: "example", Rules: []vmv1beta1.Rule{{Record: "example:total", Expr: "vector(1)"}},
+		}},
+	}}
+	cr := &vmv1beta1.VMAlert{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"}}
+	cms, manifestCM, err := makeRulesConfigMaps(cr, files, 3)
+	assert.NoError(t, err)
+	assert.Len(t, cms, 3)
+	assert.Empty(t, cms[1].BinaryData)
+	assert.Empty(t, cms[2].BinaryData)
+
+	var first rulesManifest
+	assert.NoError(t, json.Unmarshal([]byte(manifestCM.Data[rulesManifestFilename]), &first))
+	assert.Equal(t, 3, first.BucketCount)
+	assert.Len(t, first.Files, 1)
+
+	_, secondManifestCM, err := makeRulesConfigMaps(cr, files, 3)
+	assert.NoError(t, err)
+	var second rulesManifest
+	assert.NoError(t, json.Unmarshal([]byte(secondManifestCM.Data[rulesManifestFilename]), &second))
+	assert.Equal(t, first.Generation, second.Generation)
+}
+
+func TestMakeRulesConfigMapsRejectsOversizedRuleFile(t *testing.T) {
+	origLimit := config.MustGetBaseConfig().ConfigDataBudgetBytes
+	config.MustGetBaseConfig().ConfigDataBudgetBytes = 16
+	defer func() { config.MustGetBaseConfig().ConfigDataBudgetBytes = origLimit }()
+
+	files := []ruleFile{{
+		key: "default.oversized.yaml",
+		groups: []vmv1beta1.RuleGroup{{
+			Name: "oversized", Rules: []vmv1beta1.Rule{{Record: "oversized:total", Expr: "vector(1)"}},
+		}},
+	}}
+	cr := &vmv1beta1.VMAlert{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"}}
+	_, _, err := makeRulesConfigMaps(cr, files, 0)
+	assert.ErrorContains(t, err, "VMRule file=default.oversized.yaml")
+}
+
+func TestSelectRulesStableFileKeys(t *testing.T) {
+	rules := []runtime.Object{
+		&vmv1beta1.VMRule{
+			ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "default"},
+			Spec: vmv1beta1.VMRuleSpec{Groups: []vmv1beta1.RuleGroup{{
+				Name: "shared", Rules: []vmv1beta1.Rule{{Record: "a:total", Expr: "vector(1)"}},
+			}}},
+		},
+		&vmv1beta1.VMRule{
+			ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "monitoring"},
+			Spec: vmv1beta1.VMRuleSpec{Groups: []vmv1beta1.RuleGroup{{
+				Name: "shared", Rules: []vmv1beta1.Rule{{Record: "b:total", Expr: "vector(1)"}},
+			}}},
+		},
+	}
+	cr := &vmv1beta1.VMAlert{
+		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+		Spec:       vmv1beta1.VMAlertSpec{SelectAllByDefault: true},
+	}
+	_, files, err := selectRules(context.Background(), k8stools.GetTestClientWithObjects(rules), cr, true)
+	assert.NoError(t, err)
+	keys := make([]string, 0, len(files))
+	for _, f := range files {
+		keys = append(keys, f.key)
+	}
+	assert.Equal(t, []string{"default.a.yaml", "monitoring.b.yaml"}, keys)
 }
 
 func Test_deduplicateRules(t *testing.T) {
@@ -600,4 +690,34 @@ func TestCreateOrUpdate_RecordingRulesOnlyNoNotifier(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		assert.NoError(t, CreateOrUpdate(ctx, cr, fclient, cmNames))
 	})
+}
+
+func TestCreateOrUpdateCleansStaleRuleConfigMaps(t *testing.T) {
+	ctx := context.TODO()
+	cr := &vmv1beta1.VMAlert{
+		ObjectMeta: metav1.ObjectMeta{Name: "vmalert", Namespace: "default"},
+		Spec: vmv1beta1.VMAlertSpec{
+			Datasource:         vmv1beta1.VMAlertDatasourceSpec{URL: "http://vmsingle:8428"},
+			SelectAllByDefault: true,
+		},
+	}
+	fclient := k8stools.GetTestClientWithObjects(nil)
+	build.AddDefaults(fclient.Scheme())
+	fclient.Scheme().Default(cr)
+	cmNames, err := CreateOrUpdateRuleConfigMaps(ctx, fclient, cr, nil, true)
+	assert.NoError(t, err)
+
+	stale := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name:            "vm-vmalert-rulefiles-99",
+		Namespace:       cr.Namespace,
+		Labels:          cr.FinalLabels(),
+		OwnerReferences: []metav1.OwnerReference{cr.AsOwner()},
+	}}
+	assert.NoError(t, fclient.Create(ctx, stale))
+	synctest.Test(t, func(t *testing.T) {
+		assert.NoError(t, CreateOrUpdate(ctx, cr, fclient, cmNames))
+	})
+	var got corev1.ConfigMap
+	err = fclient.Get(ctx, types.NamespacedName{Name: stale.Name, Namespace: stale.Namespace}, &got)
+	assert.True(t, k8serrors.IsNotFound(err))
 }

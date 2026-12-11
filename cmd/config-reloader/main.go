@@ -46,7 +46,8 @@ var (
 		"rules-dir", "the same as watched-dir, legacy")
 	targetDir = flagutil.NewArrayString(
 		"target-dir", "when provided, must have the same number of arguments as the directories passed via --watched-dir or --rules-dir; each non-empty value causes files from the corresponding watched directory to be decompressed (if needed) and written to that target directory on change")
-	reloadURL = flag.String(
+	generationManifestPath = flag.String("generation-manifest", "", "optional path to a JSON generation manifest in a watched directory. When set, directory synchronization and reload are skipped until every projected file matches the manifest.")
+	reloadURL              = flag.String(
 		"reload-url", "http://127.0.0.1:8429/-/reload", "reload URL to trigger config reload")
 	reloadURLAuthKey = flagutil.NewPassword("reload-url-auth-key", "authKey for config reload API requests")
 	listenAddr       = flag.String(
@@ -121,12 +122,12 @@ func main() {
 			initDws = *rulesDir
 		}
 		if len(initDws) > 0 {
-			initDW, initErr := newDirWatchers(initDws, *targetDir)
+			initDW, initErr := newDirWatchersWithManifest(initDws, *targetDir, *generationManifestPath)
 			if initErr != nil {
 				logger.Fatalf("cannot create dir watcher for init: %s", initErr)
 			}
 			for _, p := range initDW.pairs {
-				if copyErr := p.sync(); copyErr != nil {
+				if copyErr := syncDirPairOnInit(ctx, &p); copyErr != nil {
 					logger.Fatalf("cannot copy dir %s to target on init: %s", p.src, copyErr)
 				}
 			}
@@ -150,7 +151,7 @@ func main() {
 		dws = *rulesDir
 	}
 
-	dw, err := newDirWatchers(dws, *targetDir)
+	dw, err := newDirWatchersWithManifest(dws, *targetDir, *generationManifestPath)
 	if err != nil {
 		logger.Fatalf("cannot start dir watcher: %s", err)
 	}

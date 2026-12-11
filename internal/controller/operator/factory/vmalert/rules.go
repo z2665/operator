@@ -2,6 +2,8 @@ package vmalert
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"hash/fnv"
 	"sort"
@@ -9,7 +11,9 @@ import (
 
 	"gopkg.in/yaml.v2"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -32,42 +36,36 @@ func CreateOrUpdateRuleConfigMaps(ctx context.Context, rclient client.Client, cr
 	return reconcileVMAlertConfig(ctx, rclient, cr, childCR, hasNotifiers)
 }
 
-func reconcileConfigsData(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAlert, groups []vmv1beta1.RuleGroup) ([]string, error) {
-	newConfigMaps, err := makeRulesConfigMaps(cr, groups)
-	if err != nil {
-		return nil, fmt.Errorf("cannot build rule configmaps for vmalert: %w", err)
-	}
-	sort.Slice(newConfigMaps, func(i, j int) bool {
-		return newConfigMaps[i].Name < newConfigMaps[j].Name
-	})
-	var needReload bool
-	var newConfigMapNames []string
-	owner := cr.AsOwner()
-	for i := range newConfigMaps {
-		cm := &newConfigMaps[i]
-		if updated, err := reconcile.ConfigMap(ctx, rclient, cm, nil, &owner); err != nil {
-			return nil, err
-		} else if updated {
-			needReload = true
-		}
-		newConfigMapNames = append(newConfigMapNames, cm.Name)
-	}
-	if needReload {
-		logger.WithContext(ctx).Info("triggering pod config reload by changing annotation")
-		if err := k8stools.UpdatePodAnnotations(ctx, rclient, cr.PodLabels(), cr.Namespace); err != nil {
-			logger.WithContext(ctx).Error(err, "failed to update vmalert pod cm-sync annotation")
-		}
-	}
-	return newConfigMapNames, nil
-}
-
-func reconcileVMAlertConfig(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAlert, childCR *vmv1beta1.VMRule, hasNotifiers bool) ([]string, error) {
-	pos, data, err := selectRules(ctx, rclient, cr, hasNotifiers)
+func reconcileConfigsData(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAlert, files []ruleFile) ([]string, error) {
+	previousBucketCount, err := currentRuleBucketCount(ctx, rclient, cr)
 	if err != nil {
 		return nil, err
 	}
-	// perform config maps content update
-	cmNames, err := reconcileConfigsData(ctx, rclient, cr, data)
+	newConfigMaps, manifestCM, err := makeRulesConfigMaps(cr, files, previousBucketCount)
+	if err != nil {
+		return nil, fmt.Errorf("cannot build rule configmaps for vmalert: %w", err)
+	}
+	newConfigMapNames := make([]string, 0, len(newConfigMaps)+1)
+	owner := cr.AsOwner()
+	for i := range newConfigMaps {
+		cm := &newConfigMaps[i]
+		if _, err := reconcile.ConfigMap(ctx, rclient, cm, nil, &owner); err != nil {
+			return nil, err
+		}
+		newConfigMapNames = append(newConfigMapNames, cm.Name)
+	}
+	if _, err := reconcile.ConfigMap(ctx, rclient, manifestCM, nil, &owner); err != nil {
+		return nil, err
+	}
+	return append(newConfigMapNames, manifestCM.Name), nil
+}
+
+func reconcileVMAlertConfig(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAlert, childCR *vmv1beta1.VMRule, hasNotifiers bool) ([]string, error) {
+	pos, files, err := selectRules(ctx, rclient, cr, hasNotifiers)
+	if err != nil {
+		return nil, err
+	}
+	cmNames, err := reconcileConfigsData(ctx, rclient, cr, files)
 	if err != nil {
 		return nil, err
 	}
@@ -92,10 +90,15 @@ type parsedObjects struct {
 	rules *build.ChildObjects[*vmv1beta1.VMRule]
 }
 
-// selectRules selects rule groups for cr. When hasNotifiers is false, alerting rules are
+type ruleFile struct {
+	key    string
+	groups []vmv1beta1.RuleGroup
+}
+
+// selectRules selects one stable file per VMRule. When hasNotifiers is false, alerting rules are
 // dropped from each group (vmalert has nowhere to send them); groups left with no rules are
 // skipped entirely. Recording rules are always kept.
-func selectRules(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAlert, hasNotifiers bool) (*parsedObjects, []vmv1beta1.RuleGroup, error) {
+func selectRules(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAlert, hasNotifiers bool) (*parsedObjects, []ruleFile, error) {
 	var rules []*vmv1beta1.VMRule
 	var nsn []string
 	if !build.IsControllerDisabled("VMRule") {
@@ -122,13 +125,14 @@ func selectRules(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAle
 		}
 	}
 	pos := &parsedObjects{rules: build.NewChildObjects("vmrule", rules, nsn)}
-	var groups []vmv1beta1.RuleGroup
+	var files []ruleFile
 	pos.rules.ForEachCollectSkipInvalid(func(rule *vmv1beta1.VMRule) error {
 		if !build.MustSkipRuntimeValidation() {
 			if err := rule.Validate(); err != nil {
 				return err
 			}
 		}
+		var groups []vmv1beta1.RuleGroup
 		for _, group := range rule.Spec.Groups {
 			if cr.Spec.EnforcedNamespaceLabel != "" {
 				for j := range group.Rules {
@@ -151,10 +155,18 @@ func selectRules(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAle
 			}
 			groups = append(groups, group)
 		}
+		if len(groups) > 0 {
+			files = append(files, ruleFile{key: ruleFileKey(rule.Namespace, rule.Name), groups: groups})
+		}
 		return nil
 	})
 	pos.rules.UpdateMetrics(ctx)
-	return pos, groups, nil
+	sort.Slice(files, func(i, j int) bool { return files[i].key < files[j].key })
+	return pos, files, nil
+}
+
+func ruleFileKey(namespace, name string) string {
+	return namespace + "." + name + ".yaml"
 }
 
 // dropAlertingRules returns rules with alerting rules removed, keeping recording rules.
@@ -169,65 +181,101 @@ func dropAlertingRules(rules []vmv1beta1.Rule) []vmv1beta1.Rule {
 	return filtered
 }
 
-// rulesFilename is the single BinaryData key in each rule ConfigMap bucket.
-const rulesFilename = "rules.yaml"
+const rulesManifestFilename = "rules-manifest.json"
 
-// packRuleGroups packs groups into buckets that each fit within limit bytes when gzip-compressed.
-// Groups with the same name must not appear in the same bucket (vmalert requires unique group names
-// within a single file). The algorithm first assigns groups to name-unique batches via greedy
-// first-fit, then splits any oversized batch further with build.PackItems (subsets preserve
-// name-uniqueness).
-func packRuleGroups(groups []vmv1beta1.RuleGroup, limit int) ([][]vmv1beta1.RuleGroup, error) {
-	// Phase 1: greedy first-fit into name-unique batches.
-	var batches [][]vmv1beta1.RuleGroup
-	batchNames := []sets.Set[string]{}
-	for _, g := range groups {
-		placed := false
-		for i := range batches {
-			if !batchNames[i].Has(g.Name) {
-				batches[i] = append(batches[i], g)
-				batchNames[i].Insert(g.Name)
-				placed = true
-				break
-			}
-		}
-		if !placed {
-			batches = append(batches, []vmv1beta1.RuleGroup{g})
-			batchNames = append(batchNames, sets.New(g.Name))
-		}
-	}
-	// Phase 2: split any oversized batch by size; subsets of a name-unique batch are also name-unique.
-	var result [][]vmv1beta1.RuleGroup
-	for _, batch := range batches {
-		sub, err := build.PackItems(batch, limit, 150)
+type rulesManifest struct {
+	Generation  string              `json:"generation"`
+	BucketCount int                 `json:"bucketCount"`
+	Files       []rulesManifestFile `json:"files"`
+}
+
+type rulesManifestFile struct {
+	Name   string `json:"name"`
+	SHA256 string `json:"sha256"`
+}
+
+type compressedRuleFile struct {
+	key        string
+	compressed []byte
+}
+
+func compressRuleFiles(files []ruleFile, limit int) ([]compressedRuleFile, error) {
+	result := make([]compressedRuleFile, 0, len(files))
+	for _, f := range files {
+		data, err := yaml.Marshal(vmv1beta1.VMRuleSpec{Groups: f.groups})
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("cannot marshal rule groups for %s: %w", f.key, err)
 		}
-		result = append(result, sub...)
+		compressed, err := build.GzipConfig(data)
+		if err != nil {
+			return nil, fmt.Errorf("cannot compress rule groups for %s: %w", f.key, err)
+		}
+		if len(compressed) > limit {
+			return nil, fmt.Errorf("VMRule file=%s compressed size=%d exceeds budget=%d", f.key, len(compressed), limit)
+		}
+		result = append(result, compressedRuleFile{key: f.key, compressed: compressed})
 	}
 	return result, nil
 }
 
-// makeRulesConfigMaps packs rule groups into gzip-compressed ConfigMap buckets using
-// build.PackItems with 50% headroom. Each bucket is stored as one "rules.yaml" BinaryData entry.
-// Always returns at least one ConfigMap so VMAlert has a valid mount target.
-func makeRulesConfigMaps(cr *vmv1beta1.VMAlert, groups []vmv1beta1.RuleGroup) ([]corev1.ConfigMap, error) {
-	buckets, err := packRuleGroups(groups, config.MustGetBaseConfig().ConfigDataBudgetBytes)
-	if err != nil {
-		return nil, fmt.Errorf("cannot pack rule groups into configmap buckets: %w", err)
-	}
-	if len(buckets) == 0 {
-		buckets = [][]vmv1beta1.RuleGroup{{}}
-	}
-	cms := make([]corev1.ConfigMap, 0, len(buckets))
-	for i, bucket := range buckets {
-		data, err := yaml.Marshal(vmv1beta1.VMRuleSpec{Groups: bucket})
-		if err != nil {
-			return nil, fmt.Errorf("cannot marshal rule groups for configmap %d: %w", i, err)
+func packCompressedFiles(files []compressedRuleFile, limit int) [][]compressedRuleFile {
+	var result [][]compressedRuleFile
+	var current []compressedRuleFile
+	var currentSize int
+	for _, f := range files {
+		if len(current) > 0 && currentSize+len(f.compressed) > limit {
+			result = append(result, current)
+			current = nil
+			currentSize = 0
 		}
-		compressed, err := build.GzipConfig(data)
-		if err != nil {
-			return nil, fmt.Errorf("cannot compress rule groups for configmap %d: %w", i, err)
+		current = append(current, f)
+		currentSize += len(f.compressed)
+	}
+	if len(current) > 0 {
+		result = append(result, current)
+	}
+	return result
+}
+
+func makeRulesConfigMaps(cr *vmv1beta1.VMAlert, files []ruleFile, previousBucketCount int) ([]corev1.ConfigMap, *corev1.ConfigMap, error) {
+	limit := config.MustGetBaseConfig().ConfigDataBudgetBytes
+	if len(files) == 0 {
+		files = []ruleFile{{key: "empty.yaml", groups: []vmv1beta1.RuleGroup{}}}
+	}
+	compressed, err := compressRuleFiles(files, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	buckets := packCompressedFiles(compressed, limit)
+	bucketCount := max(len(buckets), previousBucketCount, 1)
+	manifest := rulesManifest{BucketCount: bucketCount, Files: make([]rulesManifestFile, 0, len(compressed))}
+	for _, f := range compressed {
+		manifest.Files = append(manifest.Files, rulesManifestFile{
+			Name:   f.key,
+			SHA256: fmt.Sprintf("%x", sha256.Sum256(f.compressed)),
+		})
+	}
+	generationInput := struct {
+		BucketCount int                 `json:"bucketCount"`
+		Files       []rulesManifestFile `json:"files"`
+	}{BucketCount: manifest.BucketCount, Files: manifest.Files}
+	generationData, err := json.Marshal(generationInput)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot marshal rule generation input: %w", err)
+	}
+	manifest.Generation = fmt.Sprintf("%x", sha256.Sum256(generationData))
+	manifestData, err := json.Marshal(manifest)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot marshal rule generation manifest: %w", err)
+	}
+
+	cms := make([]corev1.ConfigMap, 0, bucketCount)
+	for i := 0; i < bucketCount; i++ {
+		binData := make(map[string][]byte)
+		if i < len(buckets) {
+			for _, f := range buckets[i] {
+				binData[f.key] = f.compressed
+			}
 		}
 		cms = append(cms, corev1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
@@ -236,10 +284,46 @@ func makeRulesConfigMaps(cr *vmv1beta1.VMAlert, groups []vmv1beta1.RuleGroup) ([
 				Labels:          cr.FinalLabels(),
 				OwnerReferences: []metav1.OwnerReference{cr.AsOwner()},
 			},
-			BinaryData: map[string][]byte{rulesFilename: compressed},
+			BinaryData: binData,
 		})
 	}
-	return cms, nil
+	manifestCM := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            ruleManifestConfigMapName(cr.Name),
+			Namespace:       cr.Namespace,
+			Labels:          cr.FinalLabels(),
+			OwnerReferences: []metav1.OwnerReference{cr.AsOwner()},
+		},
+		Data: map[string]string{rulesManifestFilename: string(manifestData)},
+	}
+	return cms, manifestCM, nil
+}
+
+func currentRuleBucketCount(ctx context.Context, rclient client.Client, cr *vmv1beta1.VMAlert) (int, error) {
+	nsn := types.NamespacedName{Name: ruleManifestConfigMapName(cr.Name), Namespace: cr.Namespace}
+	var cm corev1.ConfigMap
+	if err := rclient.Get(ctx, nsn, &cm); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("cannot get previous rule generation manifest=%s: %w", nsn.String(), err)
+	}
+	data, ok := cm.Data[rulesManifestFilename]
+	if !ok {
+		return 0, fmt.Errorf("previous rule generation manifest=%s has no %s key", nsn.String(), rulesManifestFilename)
+	}
+	var manifest rulesManifest
+	if err := json.Unmarshal([]byte(data), &manifest); err != nil {
+		return 0, fmt.Errorf("cannot parse previous rule generation manifest=%s: %w", nsn.String(), err)
+	}
+	if manifest.BucketCount < 1 {
+		return 0, fmt.Errorf("previous rule generation manifest=%s has invalid bucketCount=%d", nsn.String(), manifest.BucketCount)
+	}
+	return manifest.BucketCount, nil
+}
+
+func ruleManifestConfigMapName(vmName string) string {
+	return ruleConfigMapName(vmName) + "-manifest"
 }
 
 func ruleConfigMapName(vmName string) string {
