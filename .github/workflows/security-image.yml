@@ -73,7 +73,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: image
-          image-ref: golang:1.27.5
+          image-ref: golang:1.27.5-alpine
           severity: HIGH,CRITICAL
           exit-code: 1
           ignore-unfixed: false
