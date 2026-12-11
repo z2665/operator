@@ -5,7 +5,7 @@ on:
     inputs:
       image-tag:
         description: Shared tag for operator and config-reloader images
-        default: v0.76.0-stg.1
+        default: v0.76.0-stg.2
         required: true
         type: string
       push:
@@ -83,7 +83,7 @@ jobs:
 
       - name: Test affected components
         run: |
-          go test ./cmd/config-reloader/... ./internal/controller/operator/factory/vmalert/...
+          go test ./cmd/config-reloader/... ./internal/controller/operator/factory/vmalert/... ./internal/controller/operator/factory/reconcile/...
           cd api && go test ./operator/...
 
   build:
