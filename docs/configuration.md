@@ -412,6 +412,24 @@ In namespaced mode, the operator has the following limitations:
 
 At each watched namespace operator must have a set of required permissions, an example for a single namespace can be found at [this file](https://github.com/VictoriaMetrics/operator/blob/master/config/examples/operator_rbac_for_single_namespace.yaml).
 
+## Ignoring PVC storage size
+
+The `-ignore-pvc-size` flag delegates PVC capacity management to an external controller, such as a PVC autoscaler. It is disabled by default. Set it to `true` to ignore storage size for every resource managed by the operator:
+
+```yaml
+args:
+  - -ignore-pvc-size=true
+```
+
+When this flag is enabled, the operator:
+
+- preserves `spec.resources.requests.storage` on existing PVCs, even when the custom resource requests a different size;
+- preserves storage requests in existing StatefulSet `volumeClaimTemplates`, so size-only changes do not recreate or update StatefulSets;
+- does not wait for PVC capacity or resize conditions, since an external controller owns the resize operation;
+- continues to reconcile other PVC fields and to report unrelated API errors.
+
+Custom resource storage requests are still used when new StatefulSets or standalone PVCs are created. For an existing StatefulSet, its preserved volume claim template also determines the initial size of PVCs created for new replicas.
+
 ## Dry-run mode
 
 The `-dry-run` flag, or the `DRY_RUN=true` environment variable, checks what the operator would change in the cluster without changing anything.

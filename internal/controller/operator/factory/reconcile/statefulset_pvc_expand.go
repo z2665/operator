@@ -84,6 +84,34 @@ func getPVCByName(vcts []corev1.PersistentVolumeClaim, name string) *corev1.Pers
 	return nil
 }
 
+func preserveSTSPVCStorageRequests(existingObj, newObj *appsv1.StatefulSet) {
+	for i := range newObj.Spec.VolumeClaimTemplates {
+		newVCT := &newObj.Spec.VolumeClaimTemplates[i]
+		existingVCT := getPVCByName(existingObj.Spec.VolumeClaimTemplates, newVCT.Name)
+		if existingVCT != nil {
+			preservePVCStorageRequest(existingVCT, newVCT)
+		}
+	}
+}
+
+func preservePVCStorageRequest(existingObj, newObj *corev1.PersistentVolumeClaim) {
+	existingRequests := existingObj.Spec.Resources.Requests
+	newRequests := newObj.Spec.Resources.Requests
+	existingSize, ok := existingRequests[corev1.ResourceStorage]
+	if !ok {
+		delete(newRequests, corev1.ResourceStorage)
+		if len(newRequests) == 0 && existingRequests == nil {
+			newObj.Spec.Resources.Requests = nil
+		}
+		return
+	}
+	if newRequests == nil {
+		newRequests = make(corev1.ResourceList)
+		newObj.Spec.Resources.Requests = newRequests
+	}
+	newRequests[corev1.ResourceStorage] = existingSize.DeepCopy()
+}
+
 func updateSTSPVC(ctx context.Context, rclient client.Client, sts *appsv1.StatefulSet, prevVCTs []corev1.PersistentVolumeClaim, liveReplicas int32, ignorePodOrdinals sets.Set[int32]) error {
 	// fast path
 	if sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0 {
@@ -136,8 +164,8 @@ func updateSTSPVC(ctx context.Context, rclient client.Client, sts *appsv1.Statef
 		//
 		// changes are applied once the pod is removed from maintenance, since each reconcile compares pvcs with the claim templates.
 		if ordinal, err := podOrdinal(pvc.Name); err == nil && ignorePodOrdinals.Has(ordinal) {
-			if pvc.Spec.Resources.Requests.Storage().Cmp(*stsClaim.Spec.Resources.Requests.Storage()) != 0 ||
-				ptr.Deref(pvc.Spec.VolumeAttributesClassName, "") != ptr.Deref(stsClaim.Spec.VolumeAttributesClassName, "") {
+			sizeChanged := !ignorePVCSize && pvc.Spec.Resources.Requests.Storage().Cmp(*stsClaim.Spec.Resources.Requests.Storage()) != 0
+			if sizeChanged || ptr.Deref(pvc.Spec.VolumeAttributesClassName, "") != ptr.Deref(stsClaim.Spec.VolumeAttributesClassName, "") {
 				l.Info(fmt.Sprintf("deferring update for PVC=%s, excluded by maintenance node IDs", pvc.Name))
 			}
 			continue
@@ -177,6 +205,9 @@ func modifyPVC(ctx context.Context, rclient client.Client, existingObj, newObj, 
 		prevMeta = &prevObj.ObjectMeta
 	}
 	direction := newSize.Cmp(*existingSize)
+	if ignorePVCSize {
+		direction = 0
+	}
 	// k8s treats nil and an empty volumeAttributesClassName as the same "no class applied" value,
 	// compare them by value in order to not issue an update for a change that has no effect.
 	existingVAC := ptr.Deref(existingObj.Spec.VolumeAttributesClassName, "")

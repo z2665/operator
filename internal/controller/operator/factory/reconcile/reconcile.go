@@ -38,12 +38,18 @@ var (
 	vmWaitLogInterval   = 60 * time.Second
 
 	// dryRun skips waits for changes, which are not persisted in dry-run mode, so they never happen
-	dryRun bool
+	dryRun        bool
+	ignorePVCSize bool
 )
 
 // SetDryRun enables dry-run mode
 func SetDryRun(v bool) {
 	dryRun = v
+}
+
+// SetIgnorePVCSize preserves existing PVC storage sizes during reconciliation.
+func SetIgnorePVCSize(v bool) {
+	ignorePVCSize = v
 }
 
 // IsDryRun returns true if dry-run mode is enabled

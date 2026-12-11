@@ -56,7 +56,7 @@ func PersistentVolumeClaim(ctx context.Context, rclient client.Client, newObj, p
 }
 
 func waitForPVCReady(ctx context.Context, rclient client.Client, nsn types.NamespacedName, size resource.Quantity) error {
-	if dryRun {
+	if dryRun || ignorePVCSize {
 		return nil
 	}
 	var pvc corev1.PersistentVolumeClaim
