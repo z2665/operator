@@ -5,7 +5,7 @@ on:
     inputs:
       image-tag:
         description: Shared tag for operator and config-reloader images
-        default: v0.76.0-stg.3
+        default: v0.76.0-stg.4
         required: true
         type: string
       push:
