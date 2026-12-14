@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -305,66 +304,68 @@ func newDirWatchersWithManifest(dirs []string, targetDirs []string, manifestPath
 	return dw, nil
 }
 
+func (dw *dirWatcher) sourceDirForEvent(eventName string) string {
+	sourceDir := ""
+	for _, p := range dw.pairs {
+		if (eventName == p.src || strings.HasPrefix(eventName, p.src+string(os.PathSeparator))) && len(p.src) > len(sourceDir) {
+			sourceDir = p.src
+		}
+	}
+	if sourceDir != "" {
+		return sourceDir
+	}
+	return filepath.Dir(eventName)
+}
+
 func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 	dw.wg.Add(1)
 	filesContentHashPath := map[string][]byte{}
 	dirHash := sha256.New()
 	fHash := sha256.New()
 
-	// Returns the content hash of eventPath and whether it differs from the
-	// cache; the caller commits the hash only after a successful sync.
+	// Returns the content hash of visible top-level files and whether it differs
+	// from the cache. Projected volume timestamps and symlink targets are not
+	// part of a rule generation's identity.
 	updateCache := func(eventPath string) ([]byte, bool, error) {
 		dirHash.Reset()
-		walkDir, err := filepath.EvalSymlinks(eventPath)
+		entries, err := os.ReadDir(eventPath)
 		if err != nil {
-			return nil, false, fmt.Errorf("cannot eval symlinks for path: %s", eventPath)
+			return nil, false, fmt.Errorf("cannot read directory for path: %s, err: %w", eventPath, err)
 		}
-
-		err = filepath.WalkDir(walkDir, func(path string, d fs.DirEntry, err error) error {
-			// Kubernetes projected volumes expose hidden ..* entries such as
-			// ..data and timestamped symlink targets. Skip only those synthetic
-			// path elements, not regular files like "rules..yaml".
-			if strings.HasPrefix(filepath.Base(path), "..") {
-				return nil
+		for _, entry := range entries {
+			if entry.IsDir() || strings.HasPrefix(entry.Name(), "..") {
+				continue
 			}
-
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil
-				}
-				return fmt.Errorf("unexpected error during walk, base path: %s, err: %w", walkDir, err)
-			}
-
+			path := filepath.Join(eventPath, entry.Name())
 			f, err := os.Stat(path)
 			if err != nil {
-				return fmt.Errorf("cannot check file stat for path: %s, err: %w", path, err)
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, false, fmt.Errorf("cannot check file stat for path: %s, err: %w", path, err)
 			}
 			if f.IsDir() {
-				return nil
+				continue
 			}
-			dirHash.Write([]byte(path)) // nolint:errcheck
 			newData, err := readFileContent(path)
 			if err != nil {
-				logger.Errorf("cannot read file content: %s", err)
-				return fmt.Errorf("cannot read file content: %w", err)
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, false, fmt.Errorf("cannot read file content for path: %s, err: %w", path, err)
 			}
-			dirHash.Write(newData) // nolint:errcheck
-			// reset file hash.
+			dirHash.Write([]byte(entry.Name())) // nolint:errcheck
+			dirHash.Write(newData)              // nolint:errcheck
+
 			fHash.Reset()
 			fHash.Write(newData) // nolint:errcheck
 			newFileHash := fHash.Sum(nil)
-
 			prevFileHash := filesContentHashPath[path]
 			if bytes.Equal(prevFileHash, newFileHash) {
-				return nil
+				continue
 			}
 			filesContentHashPath[path] = newFileHash
 			logger.Infof("update needed file for path: %s", path)
-			return nil
-		})
-		if err != nil {
-			logger.Errorf("cannot walk: %s", err)
-			return nil, false, fmt.Errorf("cannot walk path: %s, err: %w", eventPath, err)
 		}
 
 		newHash := dirHash.Sum(nil)
@@ -408,7 +409,7 @@ func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 			case <-ctx.Done():
 				return
 			case event := <-dw.w.Events:
-				baseDir := filepath.Dir(event.Name)
+				baseDir := dw.sourceDirForEvent(event.Name)
 				logger.Infof("dir update: base dir: %s", baseDir)
 				newHash, reloadNeeded, err := updateCache(baseDir)
 				if err != nil {

@@ -2,10 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/fsnotify/fsnotify"
 )
 
 func TestDirWatcherProcessesRegularFilesWithDoubleDotsInName(t *testing.T) {
@@ -395,5 +398,100 @@ func TestDirWatcherSyncRemovesDeletedFilesFromTargetDir(t *testing.T) {
 
 	if _, err := os.Stat(targetFile); !os.IsNotExist(err) {
 		t.Fatalf("expected target file to be removed after source deletion, got err=%v", err)
+	}
+}
+
+func TestDirWatcherProjectedVolumeChangesAreDeduplicated(t *testing.T) {
+	src := t.TempDir()
+	target := filepath.Join(t.TempDir(), "synced")
+	firstCompressed := gzipForGenerationTest(t, []byte("groups:\n- name: first\n"))
+	firstGeneration := writeProjectedGeneration(t, src, 1, "generation-1", firstCompressed)
+	setProjectedDataLink(t, src, firstGeneration)
+	for _, name := range []string{"rules.yaml", "rules-manifest.json"} {
+		if err := os.Symlink(filepath.Join("..data", name), filepath.Join(src, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	manifestPath := filepath.Join(src, "rules-manifest.json")
+	dw, err := newDirWatchersWithManifest([]string{src}, []string{target}, manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updates := make(chan struct{}, 20)
+	ctx, cancel := context.WithCancel(context.Background())
+	dw.start(ctx, updates)
+	defer dw.close()
+	defer cancel()
+
+	select {
+	case <-updates:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected initial sync update")
+	}
+
+	sameGeneration := writeProjectedGeneration(t, src, 2, "generation-1", firstCompressed)
+	setProjectedDataLink(t, src, sameGeneration)
+	if err := os.RemoveAll(firstGeneration); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		filepath.Join(src, "..data"),
+		filepath.Join(src, "rules.yaml"),
+		filepath.Join(firstGeneration, "rules.yaml"),
+	} {
+		dw.w.Events <- fsnotify.Event{Name: name, Op: fsnotify.Write}
+	}
+	select {
+	case <-updates:
+		t.Fatal("same logical generation must not trigger another reload")
+	case <-time.After(400 * time.Millisecond):
+	}
+
+	secondCompressed := gzipForGenerationTest(t, []byte("groups:\n- name: second\n"))
+	secondGeneration := writeProjectedGeneration(t, src, 3, "generation-2", secondCompressed)
+	setProjectedDataLink(t, src, secondGeneration)
+	if err := os.RemoveAll(sameGeneration); err != nil {
+		t.Fatal(err)
+	}
+	dw.w.Events <- fsnotify.Event{Name: filepath.Join(src, "..data"), Op: fsnotify.Write}
+	select {
+	case <-updates:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected one reload for a new logical generation")
+	}
+	assertGenerationRuleContent(t, filepath.Join(target, "rules.yaml"), "groups:\n- name: second\n")
+
+	for _, name := range []string{filepath.Join(src, "..data"), filepath.Join(src, "rules.yaml")} {
+		dw.w.Events <- fsnotify.Event{Name: name, Op: fsnotify.Write}
+	}
+	select {
+	case <-updates:
+		t.Fatal("duplicate events for a synced generation must not trigger another reload")
+	case <-time.After(400 * time.Millisecond):
+	}
+}
+
+func writeProjectedGeneration(t *testing.T, src string, revision int, generation string, compressed []byte) string {
+	t.Helper()
+	dir := filepath.Join(src, fmt.Sprintf("..2026_%02d", revision))
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rules.yaml"), compressed, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeGenerationManifest(t, filepath.Join(dir, "rules-manifest.json"), generation, map[string][]byte{"rules.yaml": compressed})
+	return dir
+}
+
+func setProjectedDataLink(t *testing.T, src, generationDir string) {
+	t.Helper()
+	next := filepath.Join(src, "..data.next")
+	if err := os.Symlink(filepath.Base(generationDir), next); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(next, filepath.Join(src, "..data")); err != nil {
+		t.Fatal(err)
 	}
 }
