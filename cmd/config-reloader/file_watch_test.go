@@ -448,6 +448,21 @@ func TestDirWatcherProjectedVolumeChangesAreDeduplicated(t *testing.T) {
 	case <-time.After(400 * time.Millisecond):
 	}
 
+	manifestData, err := os.ReadFile(filepath.Join(sameGeneration, "rules-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestData = append(manifestData, '\n')
+	if err := os.WriteFile(filepath.Join(sameGeneration, "rules-manifest.json"), manifestData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dw.w.Events <- fsnotify.Event{Name: manifestPath, Op: fsnotify.Write}
+	select {
+	case <-updates:
+		t.Fatal("a different representation of the same generation must not trigger a reload")
+	case <-time.After(400 * time.Millisecond):
+	}
+
 	secondCompressed := gzipForGenerationTest(t, []byte("groups:\n- name: second\n"))
 	secondGeneration := writeProjectedGeneration(t, src, 3, "generation-2", secondCompressed)
 	setProjectedDataLink(t, src, secondGeneration)

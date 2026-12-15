@@ -244,6 +244,21 @@ func validateDirGeneration(src, manifestPath string) error {
 	return nil
 }
 
+func readDirGenerationID(manifestPath string) (string, error) {
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return "", err
+	}
+	var manifest dirGenerationManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return "", err
+	}
+	if manifest.Generation == "" {
+		return "", errors.New("generation is empty")
+	}
+	return manifest.Generation, nil
+}
+
 func syncDirPairOnInit(ctx context.Context, p *dirPair) error {
 	return wait.PollUntilContextTimeout(ctx, generationWaitInterval, generationWaitTimeout, true, func(_ context.Context) (bool, error) {
 		if err := p.sync(); err != nil {
@@ -320,6 +335,7 @@ func (dw *dirWatcher) sourceDirForEvent(eventName string) string {
 func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 	dw.wg.Add(1)
 	filesContentHashPath := map[string][]byte{}
+	syncedGenerations := map[string]string{}
 	dirHash := sha256.New()
 	fHash := sha256.New()
 
@@ -389,6 +405,11 @@ func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 		if newHash != nil {
 			filesContentHashPath[p.src] = newHash
 		}
+		if p.manifestPath != "" {
+			if generation, err := readDirGenerationID(p.manifestPath); err == nil {
+				syncedGenerations[p.src] = generation
+			}
+		}
 		syncedOnStart = true
 	}
 	triggerReload := func() {
@@ -416,23 +437,41 @@ func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 					logger.Errorf("cannot update dir watch cache: %s", err)
 					continue
 				}
+				var pair *dirPair
+				for i := range dw.pairs {
+					if dw.pairs[i].src == baseDir {
+						pair = &dw.pairs[i]
+						break
+					}
+				}
+				generation := ""
+				if pair != nil && pair.manifestPath != "" {
+					if current, err := readDirGenerationID(pair.manifestPath); err == nil {
+						generation = current
+						if current == syncedGenerations[baseDir] {
+							filesContentHashPath[baseDir] = newHash
+							continue
+						}
+						reloadNeeded = true
+					}
+				}
 				if !reloadNeeded {
 					continue
 				}
 				synced := true
-				for _, p := range dw.pairs {
-					if p.src == baseDir {
-						if err := p.sync(); err != nil {
-							logger.Errorf("cannot copy dir %s to target: %s", p.src, err)
-							synced = false
-						}
-						break
+				if pair != nil {
+					if err := pair.sync(); err != nil {
+						logger.Errorf("cannot copy dir %s to target: %s", pair.src, err)
+						synced = false
 					}
 				}
 				if !synced {
 					continue
 				}
 				filesContentHashPath[baseDir] = newHash
+				if generation != "" {
+					syncedGenerations[baseDir] = generation
+				}
 				triggerReload()
 			}
 		}
