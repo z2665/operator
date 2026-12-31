@@ -3,7 +3,10 @@ ARG BUILDINFO
 ARG BASEIMAGE=scratch
 
 # Build the manager binary
-FROM golang:1.27.5-alpine AS builder
+FROM golang:1.27.5-alpine AS builder-base
+RUN apk upgrade --no-cache
+
+FROM builder-base AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
