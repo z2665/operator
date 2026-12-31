@@ -100,7 +100,7 @@ func TestCreateOrUpdate(t *testing.T) {
 			assert.NoError(t, rclient.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.PrefixedName()}, &d))
 			k8stools.AssertConfigReloaderWatchTargetDirs(t, d.Spec.Template.Spec.Containers, map[string]string{
 				"/etc/vm/configs/my-templates": "",
-				"/etc/vmalert/rules-src-0":     "/etc/vmalert/rules-out/rules-src-0",
+				"/etc/vmalert/rules-src":       "/etc/vmalert/rules-out/synced",
 			})
 		},
 	})
@@ -434,8 +434,8 @@ func TestCreateOrUpdate(t *testing.T) {
 			var d appsv1.Deployment
 			assert.NoError(t, rclient.Get(ctx, types.NamespacedName{Namespace: cr.Namespace, Name: cr.PrefixedName()}, &d))
 			k8stools.AssertConfigReloaderWatchTargetDirs(t, d.Spec.Template.Spec.Containers, map[string]string{
-				"/etc/vm/notifier_config":  "",
-				"/etc/vmalert/rules-src-0": "/etc/vmalert/rules-out/rules-src-0",
+				"/etc/vm/notifier_config": "",
+				"/etc/vmalert/rules-src":  "/etc/vmalert/rules-out/synced",
 			})
 		},
 	})
@@ -751,6 +751,52 @@ func TestCreateOrUpdateService(t *testing.T) {
 	})
 }
 
+func TestNewPodSpecStableRulesLayout(t *testing.T) {
+	ctx := context.Background()
+	cr := &vmv1beta1.VMAlert{
+		ObjectMeta: metav1.ObjectMeta{Name: "stable", Namespace: "default"},
+		Spec: vmv1beta1.VMAlertSpec{
+			Datasource:         vmv1beta1.VMAlertDatasourceSpec{URL: "http://datasource"},
+			SelectAllByDefault: true,
+		},
+	}
+	fclient := k8stools.GetTestClientWithObjects(nil)
+	build.AddDefaults(fclient.Scheme())
+	fclient.Scheme().Default(cr)
+	cmNames := []string{"vm-stable-rulefiles-0", "vm-stable-rulefiles-1", "vm-stable-rulefiles-manifest"}
+	spec, err := newPodSpec(cr, cmNames, getAssetsCache(ctx, fclient, cr))
+	assert.NoError(t, err)
+
+	var projected *corev1.ProjectedVolumeSource
+	for _, volume := range spec.Template.Spec.Volumes {
+		if volume.Name == "rules-src" {
+			projected = volume.Projected
+		}
+	}
+	if !assert.NotNil(t, projected) {
+		return
+	}
+	var sourceNames []string
+	for _, source := range projected.Sources {
+		sourceNames = append(sourceNames, source.ConfigMap.Name)
+	}
+	assert.Equal(t, cmNames, sourceNames)
+
+	containers := append([]corev1.Container{}, spec.Template.Spec.Containers...)
+	containers = append(containers, spec.Template.Spec.InitContainers...)
+	var reloaderCount int
+	for _, container := range containers {
+		if container.Name == "config-reloader" || container.Name == "config-init" {
+			assert.Contains(t, container.Args, "--generation-manifest=/etc/vmalert/rules-src/rules-manifest.json")
+			reloaderCount++
+		}
+		if container.Name == "vmalert" {
+			assert.Contains(t, container.Args, "-rule=\"/etc/vmalert/rules-out/synced/*.yaml\"")
+		}
+	}
+	assert.Equal(t, 2, reloaderCount)
+}
+
 func Test_buildVMAlertArgs(t *testing.T) {
 	type opts struct {
 		cr                 *vmv1beta1.VMAlert
@@ -790,7 +836,7 @@ func Test_buildVMAlertArgs(t *testing.T) {
 			},
 		},
 		ruleConfigMapNames: []string{"first-rule-cm.yaml"},
-		want:               []string{"-datasource.url=http://vmsingle-url", "-httpListenAddr=:8080", "-notifier.url=http://test", "-rule=\"/etc/vmalert/rules-out/rules-src-0/*.yaml\""},
+		want:               []string{"-datasource.url=http://vmsingle-url", "-httpListenAddr=:8080", "-notifier.url=http://test", "-rule=\"/etc/vmalert/rules-out/synced/*.yaml\""},
 	})
 
 	// with tls args
@@ -820,7 +866,7 @@ func Test_buildVMAlertArgs(t *testing.T) {
 			},
 		},
 		ruleConfigMapNames: []string{"first-rule-cm.yaml"},
-		want:               []string{"--datasource.headers=x-org-id:one^^x-org-tenant:5", "-datasource.tlsCAFile=/path/to/sa", "-datasource.tlsInsecureSkipVerify=true", "-datasource.tlsKeyFile=/path/to/key", "-datasource.url=http://vmsingle-url", "-httpListenAddr=:8080", "-notifier.url=http://test", "-rule=\"/etc/vmalert/rules-out/rules-src-0/*.yaml\""},
+		want:               []string{"--datasource.headers=x-org-id:one^^x-org-tenant:5", "-datasource.tlsCAFile=/path/to/sa", "-datasource.tlsInsecureSkipVerify=true", "-datasource.tlsKeyFile=/path/to/key", "-datasource.url=http://vmsingle-url", "-httpListenAddr=:8080", "-notifier.url=http://test", "-rule=\"/etc/vmalert/rules-out/synced/*.yaml\""},
 	})
 
 	// with static and selector notifiers
@@ -921,7 +967,7 @@ func Test_buildVMAlertArgs(t *testing.T) {
 		want: []string{
 			"-datasource.url=http://vmsingle-url",
 			"-httpListenAddr=:8080",
-			"-rule=\"/etc/vmalert/rules-out/rules-src-0/*.yaml\"",
+			"-rule=\"/etc/vmalert/rules-out/synced/*.yaml\"",
 		},
 	})
 }

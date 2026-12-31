@@ -5,9 +5,10 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/VictoriaMetrics/VictoriaMetrics/lib/logger"
 	"github.com/fsnotify/fsnotify"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 )
 
 type fileWatcher struct {
@@ -118,14 +120,20 @@ func readFileContent(src string) ([]byte, error) {
 }
 
 type dirPair struct {
-	src    string
-	target string // empty means reload-only, no copy
+	src          string
+	target       string // empty means reload-only, no copy
+	manifestPath string
 }
 
 // sync atomically replaces p.target with the decompressed contents of p.src.
 // All new content is first written to a sibling temp directory; the target is
 // swapped in a single rename so readers never observe a partial state.
 func (p *dirPair) sync() error {
+	if p.manifestPath != "" {
+		if err := validateDirGeneration(p.src, p.manifestPath); err != nil {
+			return err
+		}
+	}
 	if p.target == "" {
 		return nil
 	}
@@ -142,7 +150,7 @@ func (p *dirPair) sync() error {
 	}
 	srcNames := sets.New[string]()
 	for _, e := range srcEntries {
-		if e.IsDir() || strings.HasPrefix(e.Name(), "..") {
+		if e.IsDir() || strings.HasPrefix(e.Name(), "..") || e.Name() == filepath.Base(p.manifestPath) {
 			continue
 		}
 		srcNames.Insert(e.Name())
@@ -174,6 +182,96 @@ func (p *dirPair) sync() error {
 	return nil
 }
 
+var errDirGenerationMismatch = errors.New("projected files do not match generation manifest")
+
+var (
+	generationWaitInterval = time.Second
+	generationWaitTimeout  = 80 * time.Second
+)
+
+type dirGenerationManifest struct {
+	Generation  string `json:"generation"`
+	BucketCount int    `json:"bucketCount"`
+	Files       []struct {
+		Name   string `json:"name"`
+		SHA256 string `json:"sha256"`
+	} `json:"files"`
+}
+
+func validateDirGeneration(src, manifestPath string) error {
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return fmt.Errorf("%w: cannot read %s: %v", errDirGenerationMismatch, manifestPath, err)
+	}
+	var manifest dirGenerationManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return fmt.Errorf("%w: cannot parse %s: %v", errDirGenerationMismatch, manifestPath, err)
+	}
+	if manifest.Generation == "" || manifest.BucketCount < 1 {
+		return fmt.Errorf("%w: invalid generation=%q or bucketCount=%d", errDirGenerationMismatch, manifest.Generation, manifest.BucketCount)
+	}
+	expected := make(map[string]string, len(manifest.Files))
+	for _, f := range manifest.Files {
+		if _, ok := expected[f.Name]; ok {
+			return fmt.Errorf("%w: duplicate file=%s in generation=%s", errDirGenerationMismatch, f.Name, manifest.Generation)
+		}
+		expected[f.Name] = f.SHA256
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return fmt.Errorf("%w: cannot read source directory=%s: %v", errDirGenerationMismatch, src, err)
+	}
+	actual := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || strings.HasPrefix(entry.Name(), "..") || entry.Name() == filepath.Base(manifestPath) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(src, entry.Name()))
+		if err != nil {
+			return fmt.Errorf("%w: cannot read projected file=%s: %v", errDirGenerationMismatch, entry.Name(), err)
+		}
+		actual[entry.Name()] = fmt.Sprintf("%x", sha256.Sum256(data))
+	}
+	if len(actual) != len(expected) {
+		return fmt.Errorf("%w: generation=%s has %d files, projected directory has %d", errDirGenerationMismatch, manifest.Generation, len(expected), len(actual))
+	}
+	for name, expectedHash := range expected {
+		actualHash, ok := actual[name]
+		if !ok || actualHash != expectedHash {
+			return fmt.Errorf("%w: file=%s does not match generation=%s", errDirGenerationMismatch, name, manifest.Generation)
+		}
+	}
+	return nil
+}
+
+func readDirGenerationID(manifestPath string) (string, error) {
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return "", err
+	}
+	var manifest dirGenerationManifest
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return "", err
+	}
+	if manifest.Generation == "" {
+		return "", errors.New("generation is empty")
+	}
+	return manifest.Generation, nil
+}
+
+func syncDirPairOnInit(ctx context.Context, p *dirPair) error {
+	return wait.PollUntilContextTimeout(ctx, generationWaitInterval, generationWaitTimeout, true, func(_ context.Context) (bool, error) {
+		if err := p.sync(); err != nil {
+			if errors.Is(err, errDirGenerationMismatch) {
+				logger.Infof("waiting for complete rule generation in %s: %s", p.src, err)
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	})
+}
+
 type dirWatcher struct {
 	pairs []dirPair
 	wg    sync.WaitGroup
@@ -184,6 +282,10 @@ type dirWatcher struct {
 // If non-empty, targetDirs must have the same length as dirs. A watched dir with no
 // corresponding target only triggers a reload on change.
 func newDirWatchers(dirs []string, targetDirs []string) (*dirWatcher, error) {
+	return newDirWatchersWithManifest(dirs, targetDirs, "")
+}
+
+func newDirWatchersWithManifest(dirs []string, targetDirs []string, manifestPath string) (*dirWatcher, error) {
 	if err := validateTargetDirCount(len(targetDirs), len(dirs)); err != nil {
 		return nil, err
 	}
@@ -192,6 +294,8 @@ func newDirWatchers(dirs []string, targetDirs []string) (*dirWatcher, error) {
 		return nil, fmt.Errorf("cannot create new dir watcher: %w", err)
 	}
 	dw := &dirWatcher{w: w, pairs: make([]dirPair, 0, len(dirs))}
+	manifestDir := filepath.Clean(filepath.Dir(manifestPath))
+	manifestMatched := manifestPath == ""
 	for i, dir := range dirs {
 		logger.Infof("starting watcher for dir: %s", dir)
 		if err := w.Add(dir); err != nil {
@@ -201,71 +305,83 @@ func newDirWatchers(dirs []string, targetDirs []string) (*dirWatcher, error) {
 		if len(targetDirs) > 0 {
 			target = targetDirs[i]
 		}
-		dw.pairs = append(dw.pairs, dirPair{src: dir, target: target})
+		pair := dirPair{src: dir, target: target}
+		if manifestDir == filepath.Clean(dir) {
+			pair.manifestPath = manifestPath
+			manifestMatched = true
+		}
+		dw.pairs = append(dw.pairs, pair)
+	}
+	if !manifestMatched {
+		_ = w.Close()
+		return nil, fmt.Errorf("generation manifest=%s is not inside any watched directory", manifestPath)
 	}
 	return dw, nil
+}
+
+func (dw *dirWatcher) sourceDirForEvent(eventName string) string {
+	sourceDir := ""
+	for _, p := range dw.pairs {
+		if (eventName == p.src || strings.HasPrefix(eventName, p.src+string(os.PathSeparator))) && len(p.src) > len(sourceDir) {
+			sourceDir = p.src
+		}
+	}
+	if sourceDir != "" {
+		return sourceDir
+	}
+	return filepath.Dir(eventName)
 }
 
 func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 	dw.wg.Add(1)
 	filesContentHashPath := map[string][]byte{}
+	syncedGenerations := map[string]string{}
 	dirHash := sha256.New()
 	fHash := sha256.New()
 
-	// Returns the content hash of eventPath and whether it differs from the
-	// cache; the caller commits the hash only after a successful sync.
+	// Returns the content hash of visible top-level files and whether it differs
+	// from the cache. Projected volume timestamps and symlink targets are not
+	// part of a rule generation's identity.
 	updateCache := func(eventPath string) ([]byte, bool, error) {
 		dirHash.Reset()
-		walkDir, err := filepath.EvalSymlinks(eventPath)
+		entries, err := os.ReadDir(eventPath)
 		if err != nil {
-			return nil, false, fmt.Errorf("cannot eval symlinks for path: %s", eventPath)
+			return nil, false, fmt.Errorf("cannot read directory for path: %s, err: %w", eventPath, err)
 		}
-
-		err = filepath.WalkDir(walkDir, func(path string, d fs.DirEntry, err error) error {
-			// Kubernetes projected volumes expose hidden ..* entries such as
-			// ..data and timestamped symlink targets. Skip only those synthetic
-			// path elements, not regular files like "rules..yaml".
-			if strings.HasPrefix(filepath.Base(path), "..") {
-				return nil
+		for _, entry := range entries {
+			if entry.IsDir() || strings.HasPrefix(entry.Name(), "..") {
+				continue
 			}
-
-			if err != nil {
-				if os.IsNotExist(err) {
-					return nil
-				}
-				return fmt.Errorf("unexpected error during walk, base path: %s, err: %w", walkDir, err)
-			}
-
+			path := filepath.Join(eventPath, entry.Name())
 			f, err := os.Stat(path)
 			if err != nil {
-				return fmt.Errorf("cannot check file stat for path: %s, err: %w", path, err)
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, false, fmt.Errorf("cannot check file stat for path: %s, err: %w", path, err)
 			}
 			if f.IsDir() {
-				return nil
+				continue
 			}
-			dirHash.Write([]byte(path)) // nolint:errcheck
 			newData, err := readFileContent(path)
 			if err != nil {
-				logger.Errorf("cannot read file content: %s", err)
-				return fmt.Errorf("cannot read file content: %w", err)
+				if os.IsNotExist(err) {
+					continue
+				}
+				return nil, false, fmt.Errorf("cannot read file content for path: %s, err: %w", path, err)
 			}
-			dirHash.Write(newData) // nolint:errcheck
-			// reset file hash.
+			dirHash.Write([]byte(entry.Name())) // nolint:errcheck
+			dirHash.Write(newData)              // nolint:errcheck
+
 			fHash.Reset()
 			fHash.Write(newData) // nolint:errcheck
 			newFileHash := fHash.Sum(nil)
-
 			prevFileHash := filesContentHashPath[path]
 			if bytes.Equal(prevFileHash, newFileHash) {
-				return nil
+				continue
 			}
 			filesContentHashPath[path] = newFileHash
 			logger.Infof("update needed file for path: %s", path)
-			return nil
-		})
-		if err != nil {
-			logger.Errorf("cannot walk: %s", err)
-			return nil, false, fmt.Errorf("cannot walk path: %s, err: %w", eventPath, err)
 		}
 
 		newHash := dirHash.Sum(nil)
@@ -289,6 +405,11 @@ func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 		if newHash != nil {
 			filesContentHashPath[p.src] = newHash
 		}
+		if p.manifestPath != "" {
+			if generation, err := readDirGenerationID(p.manifestPath); err == nil {
+				syncedGenerations[p.src] = generation
+			}
+		}
 		syncedOnStart = true
 	}
 	triggerReload := func() {
@@ -309,30 +430,48 @@ func (dw *dirWatcher) start(ctx context.Context, updates chan struct{}) {
 			case <-ctx.Done():
 				return
 			case event := <-dw.w.Events:
-				baseDir := filepath.Dir(event.Name)
+				baseDir := dw.sourceDirForEvent(event.Name)
 				logger.Infof("dir update: base dir: %s", baseDir)
 				newHash, reloadNeeded, err := updateCache(baseDir)
 				if err != nil {
 					logger.Errorf("cannot update dir watch cache: %s", err)
 					continue
 				}
+				var pair *dirPair
+				for i := range dw.pairs {
+					if dw.pairs[i].src == baseDir {
+						pair = &dw.pairs[i]
+						break
+					}
+				}
+				generation := ""
+				if pair != nil && pair.manifestPath != "" {
+					if current, err := readDirGenerationID(pair.manifestPath); err == nil {
+						generation = current
+						if current == syncedGenerations[baseDir] {
+							filesContentHashPath[baseDir] = newHash
+							continue
+						}
+						reloadNeeded = true
+					}
+				}
 				if !reloadNeeded {
 					continue
 				}
 				synced := true
-				for _, p := range dw.pairs {
-					if p.src == baseDir {
-						if err := p.sync(); err != nil {
-							logger.Errorf("cannot copy dir %s to target: %s", p.src, err)
-							synced = false
-						}
-						break
+				if pair != nil {
+					if err := pair.sync(); err != nil {
+						logger.Errorf("cannot copy dir %s to target: %s", pair.src, err)
+						synced = false
 					}
 				}
 				if !synced {
 					continue
 				}
 				filesContentHashPath[baseDir] = newHash
+				if generation != "" {
+					syncedGenerations[baseDir] = generation
+				}
 				triggerReload()
 			}
 		}
